@@ -1,0 +1,281 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Face Attendance</title>
+<style>
+  :root { --bg:#0f172a; --card:#1e293b; --text:#e2e8f0; --muted:#94a3b8; --accent:#38bdf8; --ok:#4ade80; --warn:#fbbf24; --bad:#f87171; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, sans-serif; background:var(--bg); color:var(--text); }
+  header { padding:14px 16px; display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }
+  h1 { font-size:1.1rem; margin:0; }
+  .tabs button { background:var(--card); color:var(--muted); border:0; padding:8px 14px; border-radius:8px; cursor:pointer; font-size:.9rem; }
+  .tabs button.active { background:var(--accent); color:#0f172a; font-weight:600; }
+  main { max-width:900px; margin:0 auto; padding:0 16px 32px; display:grid; gap:16px; }
+  .stage { position:relative; background:#000; border-radius:12px; overflow:hidden; aspect-ratio:4/3; max-height:70vh; margin:0 auto; width:100%; }
+  video, canvas { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; }
+  #status { text-align:center; color:var(--muted); min-height:1.4em; }
+  .card { background:var(--card); border-radius:12px; padding:14px; }
+  .card h2 { font-size:.95rem; margin:0 0 10px; }
+  ul { list-style:none; margin:0; padding:0; display:grid; gap:6px; }
+  li { display:flex; justify-content:space-between; align-items:center; gap:8px; padding:8px 10px; background:#0f172a; border-radius:8px; font-size:.9rem; }
+  li .in { color:var(--ok); } li .out { color:var(--warn); } li .skip { color:var(--muted); }
+  input { width:100%; padding:10px; border-radius:8px; border:1px solid #334155; background:#0f172a; color:var(--text); font-size:1rem; margin-bottom:8px; }
+  button.primary { background:var(--accent); color:#0f172a; border:0; padding:10px 16px; border-radius:8px; font-weight:600; cursor:pointer; font-size:1rem; }
+  button.primary:disabled { opacity:.5; cursor:default; }
+  button.small { background:transparent; color:var(--bad); border:1px solid var(--bad); padding:4px 8px; border-radius:6px; cursor:pointer; }
+  .hidden { display:none; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Face Attendance</h1>
+  <div class="tabs">
+    <button id="tabAttend" class="active">Attendance</button>
+    <button id="tabEnroll">Enroll</button>
+  </div>
+</header>
+
+<main>
+  <div class="stage">
+    <video id="video" autoplay muted playsinline></video>
+    <canvas id="overlay"></canvas>
+  </div>
+  <div id="status">Starting…</div>
+
+  <section id="attendPanel" class="card">
+    <h2>Today's scans</h2>
+    <ul id="log"></ul>
+  </section>
+
+  <section id="enrollPanel" class="hidden">
+    <div class="card">
+      <h2>Enroll a person</h2>
+      <input id="nameInput" placeholder="Full name" autocomplete="off">
+      <input id="idInput" placeholder="ID number (optional)" autocomplete="off">
+      <button id="enrollBtn" class="primary">Capture 5 samples &amp; save</button>
+      <p style="color:var(--muted);font-size:.85rem;margin:10px 0 0">
+        Face the camera in good light. Slightly turn your head between samples. Only one face in frame.
+      </p>
+    </div>
+    <div class="card" style="margin-top:16px">
+      <h2>Enrolled people</h2>
+      <ul id="peopleList"></ul>
+    </div>
+  </section>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/@vladmandic/face-api/dist/face-api.js"></script>
+<script>
+// ===== CONFIG: paste your Apps Script Web App URL here =====
+const SCRIPT_URL = 'PASTE_YOUR_WEB_APP_URL_HERE';
+// ===========================================================
+
+const MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api/model/';
+const MATCH_THRESHOLD = 0.5;          // lower = stricter
+const CONFIRM_FRAMES = 3;             // consecutive frames before logging
+const CLIENT_COOLDOWN_MS = 5 * 60e3;  // don't re-send the same person within 5 min
+const SAMPLES = 5;
+
+const $ = (id) => document.getElementById(id);
+const video = $('video'), overlay = $('overlay');
+
+let key = sessionStorage.getItem('key') || '';
+let people = [];
+let names = {};
+let matcher = null;
+let mode = 'attend';
+let enrolling = false;
+const streak = {};
+const lastSent = {};
+
+const setStatus = (m) => { $('status').textContent = m; };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function askKey() {
+  key = (prompt('Enter the passcode') || '').trim();
+  sessionStorage.setItem('key', key);
+}
+
+async function api(payload) {
+  let res;
+  if (!payload) {
+    res = await fetch(SCRIPT_URL + '?key=' + encodeURIComponent(key));
+  } else {
+    // text/plain body avoids a CORS preflight, which Apps Script does not support
+    res = await fetch(SCRIPT_URL, { method: 'POST', body: JSON.stringify(Object.assign({ key: key }, payload)) });
+  }
+  const data = await res.json();
+  if (!data.ok && data.error === 'unauthorized') {
+    sessionStorage.removeItem('key');
+    key = '';
+  }
+  return data;
+}
+
+async function loadPeople() {
+  const res = await api();
+  if (!res.ok) throw new Error(res.error || 'Could not load people');
+  people = res.people;
+  names = {};
+  people.forEach((p) => { names[p.id] = p.name; });
+  matcher = people.length
+    ? new faceapi.FaceMatcher(
+        people.map((p) => new faceapi.LabeledFaceDescriptors(p.id, p.descriptors.map((d) => new Float32Array(d)))),
+        MATCH_THRESHOLD)
+    : null;
+  renderPeople();
+}
+
+function renderPeople() {
+  const ul = $('peopleList');
+  ul.innerHTML = '';
+  if (!people.length) { ul.innerHTML = '<li><span style="color:var(--muted)">No one enrolled yet</span></li>'; return; }
+  people.forEach((p) => {
+    const li = document.createElement('li');
+    li.innerHTML = '<span></span>';
+    li.firstChild.textContent = p.name + ' (' + p.id + ')';
+    const b = document.createElement('button');
+    b.className = 'small'; b.textContent = 'Remove';
+    b.onclick = async () => {
+      if (!confirm('Remove ' + p.name + '?')) return;
+      const r = await api({ action: 'remove', id: p.id });
+      if (r.ok) await loadPeople(); else alert(r.error);
+    };
+    li.appendChild(b);
+    ul.appendChild(li);
+  });
+}
+
+function addLog(res) {
+  const li = document.createElement('li');
+  const label = res.type === 'in' ? 'Time In' : res.type === 'out' ? 'Time Out' : 'Already logged';
+  li.innerHTML = '<span></span><span class="' + res.type + '"></span>';
+  li.children[0].textContent = res.name;
+  li.children[1].textContent = label + ' · ' + res.time;
+  $('log').prepend(li);
+}
+
+async function logAttendance(id) {
+  try {
+    const res = await api({ action: 'attend', id: id });
+    if (res.ok) { addLog(res); }
+    else { delete lastSent[id]; setStatus('Error: ' + res.error); }
+  } catch (e) {
+    delete lastSent[id];
+    setStatus('Network error, will retry');
+  }
+}
+
+function handleAttend(dets) {
+  const seen = new Set();
+  const ctx = overlay.getContext('2d');
+  ctx.lineWidth = 3; ctx.font = '18px system-ui'; ctx.textBaseline = 'top';
+  dets.forEach((d) => {
+    const m = matcher ? matcher.findBestMatch(d.descriptor) : { label: 'unknown' };
+    const known = m.label !== 'unknown';
+    const b = d.detection.box;
+    ctx.strokeStyle = known ? '#4ade80' : '#f87171';
+    ctx.strokeRect(b.x, b.y, b.width, b.height);
+    ctx.fillStyle = known ? '#4ade80' : '#f87171';
+    ctx.fillText(known ? names[m.label] : 'Unknown', b.x + 4, Math.max(0, b.y - 24));
+    if (!known) return;
+    seen.add(m.label);
+    streak[m.label] = (streak[m.label] || 0) + 1;
+    if (streak[m.label] >= CONFIRM_FRAMES && Date.now() - (lastSent[m.label] || 0) > CLIENT_COOLDOWN_MS) {
+      lastSent[m.label] = Date.now();
+      logAttendance(m.label);
+    }
+  });
+  Object.keys(streak).forEach((k) => { if (!seen.has(k)) streak[k] = 0; });
+  setStatus(dets.length ? '' : 'Looking for faces…');
+}
+
+async function tick() {
+  try {
+    if (video.readyState >= 2 && !enrolling) {
+      if (overlay.width !== video.videoWidth) { overlay.width = video.videoWidth; overlay.height = video.videoHeight; }
+      overlay.getContext('2d').clearRect(0, 0, overlay.width, overlay.height);
+      if (mode === 'attend') {
+        const dets = await faceapi
+          .detectAllFaces(video, new faceapi.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.5 }))
+          .withFaceLandmarks().withFaceDescriptors();
+        handleAttend(dets);
+      }
+    }
+  } catch (e) { console.error(e); }
+  setTimeout(tick, 400);
+}
+
+async function enroll() {
+  const name = $('nameInput').value.trim();
+  if (!name) { alert('Enter a name first'); return; }
+  const id = $('idInput').value.trim();
+  enrolling = true;
+  $('enrollBtn').disabled = true;
+  const samples = [];
+  const opts = new faceapi.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.6 });
+  try {
+    let tries = 0;
+    while (samples.length < SAMPLES && tries < 60) {
+      tries++;
+      const dets = await faceapi.detectAllFaces(video, opts).withFaceLandmarks().withFaceDescriptors();
+      if (dets.length !== 1) { setStatus(dets.length ? 'Only one face please' : 'No face found'); await sleep(400); continue; }
+      samples.push(Array.from(dets[0].descriptor).map((v) => +v.toFixed(4)));
+      setStatus('Captured ' + samples.length + '/' + SAMPLES + ' — turn your head slightly');
+      await sleep(800);
+    }
+    if (samples.length < SAMPLES) { setStatus('Could not capture enough samples. Try again.'); return; }
+    setStatus('Saving…');
+    const res = await api({ action: 'enroll', name: name, id: id, descriptors: samples });
+    if (!res.ok) { setStatus('Error: ' + res.error); return; }
+    $('nameInput').value = ''; $('idInput').value = '';
+    await loadPeople();
+    setStatus('Saved ' + res.name + ' ✔');
+  } catch (e) {
+    setStatus('Error: ' + e.message);
+  } finally {
+    enrolling = false;
+    $('enrollBtn').disabled = false;
+  }
+}
+
+function setMode(m) {
+  mode = m;
+  $('tabAttend').classList.toggle('active', m === 'attend');
+  $('tabEnroll').classList.toggle('active', m === 'enroll');
+  $('attendPanel').classList.toggle('hidden', m !== 'attend');
+  $('enrollPanel').classList.toggle('hidden', m !== 'enroll');
+  setStatus('');
+}
+
+async function init() {
+  if (SCRIPT_URL.indexOf('PASTE_') === 0) { setStatus('Set SCRIPT_URL in index.html first'); return; }
+  if (!key) askKey();
+  try {
+    setStatus('Loading face models…');
+    await Promise.all([
+      faceapi.nets.tinyFaceDetector.loadFromUri(MODEL_URL),
+      faceapi.nets.faceLandmark68Net.loadFromUri(MODEL_URL),
+      faceapi.nets.faceRecognitionNet.loadFromUri(MODEL_URL),
+    ]);
+    setStatus('Starting camera…');
+    video.srcObject = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: 640, height: 480 }, audio: false });
+    setStatus('Loading people…');
+    await loadPeople();
+    setStatus('');
+    tick();
+  } catch (e) {
+    if (!key) { setStatus('Wrong passcode. Refresh and try again.'); return; }
+    setStatus('Error: ' + e.message);
+  }
+}
+
+$('tabAttend').onclick = () => setMode('attend');
+$('tabEnroll').onclick = () => setMode('enroll');
+$('enrollBtn').onclick = enroll;
+init();
+</script>
+</body>
+</html>
